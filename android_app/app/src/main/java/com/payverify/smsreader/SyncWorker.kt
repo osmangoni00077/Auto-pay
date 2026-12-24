@@ -11,6 +11,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.time.Instant
+import java.util.concurrent.TimeUnit
 
 class SecurePrefs(context: Context) {
     private val masterKey = MasterKey.Builder(context)
@@ -51,7 +52,11 @@ class SecurePrefs(context: Context) {
 }
 
 class SyncWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
-    private val client = OkHttpClient()
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .build()
 
     override fun doWork(): Result {
         val prefs = SecurePrefs(applicationContext)

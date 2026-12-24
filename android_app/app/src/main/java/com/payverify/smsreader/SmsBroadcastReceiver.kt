@@ -21,30 +21,30 @@ class SmsBroadcastReceiver : BroadcastReceiver() {
         if (!prefs.isListeningActive() || !prefs.isPaired()) return
 
         val messages = Telephony.Sms.Intents.getMessagesFromIntent(intent)
-        for (sms in messages) {
-            val sender = sms.originatingAddress.orEmpty()
-            val body = sms.messageBody.orEmpty()
-            val parsed = SmsParser.parse(sender, body) ?: continue
+        if (messages.isNullOrEmpty()) return
 
-            val inputData = Data.Builder()
-                .putString("provider", parsed.provider)
-                .putString("trx_id", parsed.trxId)
-                .putDouble("amount", parsed.amount)
-                .putString("transaction_type", parsed.transactionType)
-                .putString("sms_received_at", Instant.now().toString())
-                .build()
+        val sender = messages.firstOrNull()?.originatingAddress.orEmpty()
+        val fullBody = messages.joinToString(separator = "") { it.messageBody.orEmpty() }
+        val parsed = SmsParser.parse(sender, fullBody) ?: return
 
-            val constraints = Constraints.Builder()
-                .setRequiredNetworkType(NetworkType.CONNECTED)
-                .build()
+        val inputData = Data.Builder()
+            .putString("provider", parsed.provider)
+            .putString("trx_id", parsed.trxId)
+            .putDouble("amount", parsed.amount)
+            .putString("transaction_type", parsed.transactionType)
+            .putString("sms_received_at", Instant.now().toString())
+            .build()
 
-            val workRequest = OneTimeWorkRequestBuilder<SyncWorker>()
-                .setInputData(inputData)
-                .setConstraints(constraints)
-                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
-                .build()
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
 
-            WorkManager.getInstance(context).enqueue(workRequest)
-        }
+        val workRequest = OneTimeWorkRequestBuilder<SyncWorker>()
+            .setInputData(inputData)
+            .setConstraints(constraints)
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
+            .build()
+
+        WorkManager.getInstance(context).enqueue(workRequest)
     }
 }
