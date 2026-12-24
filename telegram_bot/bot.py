@@ -16,7 +16,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Dict, List, Literal, Optional, Tuple
 from urllib.parse import urlparse
 
 import httpx
@@ -43,23 +43,33 @@ load_dotenv()
 # 1. CONFIGURATION & SQLITE DATABASE (AUTO-CREATED)
 # ==============================================================================
 
+# Optional direct token slot for private hosting (keep placeholder before pushing to public GitHub)
+BOT_TOKEN = "PASTE_YOUR_BOT_TOKEN_HERE"
+TELEGRAM_BOT_TOKEN = (
+    BOT_TOKEN.strip()
+    if BOT_TOKEN.strip() and BOT_TOKEN.strip() != "PASTE_YOUR_BOT_TOKEN_HERE"
+    else os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+)
+
 DB_PATH = Path(os.getenv("SQLITE_DB_PATH", "data/payverify.sqlite"))
-PORT = int(os.getenv("PORT", "8000"))
+PORT = int(
+    os.getenv("PORT")
+    or os.getenv("SERVER_PORT")
+    or os.getenv("APP_PORT")
+    or os.getenv("P_SERVER_PORT")
+    or "8000"
+)
 
 
 def detect_public_base_url() -> str:
-    explicit = os.getenv("BACKEND_BASE_URL", "").strip()
-    if explicit:
-        return explicit.rstrip("/")
-    render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip()
-    if render_url:
-        return render_url.rstrip("/")
-    railway_domain = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip()
-    if railway_domain:
-        return f"https://{railway_domain.strip('/')}"
-    koyeb_domain = os.getenv("KOYEB_PUBLIC_DOMAIN", "").strip()
-    if koyeb_domain:
-        return f"https://{koyeb_domain.strip('/')}"
+    for env_key in ("BACKEND_BASE_URL", "RENDER_EXTERNAL_URL", "RAILWAY_STATIC_URL"):
+        val = os.getenv(env_key, "").strip()
+        if val:
+            return val.rstrip("/")
+    for domain_key in ("RAILWAY_PUBLIC_DOMAIN", "KOYEB_PUBLIC_DOMAIN", "REPLIT_DEV_DOMAIN"):
+        dom = os.getenv(domain_key, "").strip()
+        if dom:
+            return f"https://{dom.strip('/')}"
     fly_app = os.getenv("FLY_APP_NAME", "").strip()
     if fly_app:
         return f"https://{fly_app}.fly.dev"
@@ -82,6 +92,7 @@ def detect_public_base_url() -> str:
 
 
 PUBLIC_BASE_URL = detect_public_base_url()
+api_listen_error: Optional[str] = None
 
 
 def build_connect_key(base_url: str, pairing_code: str) -> str:
@@ -271,28 +282,57 @@ def init_db() -> None:
                 message TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS bot_config (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             """
         )
+
+
+def get_effective_base_url() -> str:
+    try:
+        with db_session() as conn:
+            row = conn.execute("SELECT value FROM bot_config WHERE key = 'server_url'").fetchone()
+            if row and row["value"].strip():
+                return row["value"].strip().rstrip("/")
+    except Exception:
+        pass
+    return PUBLIC_BASE_URL
+
+
+async def check_server_reachability(base_url: str) -> Tuple[bool, str]:
+    if api_listen_error:
+        return False, f"API server port {PORT} failed to bind ({api_listen_error})"
+    try:
+        async with httpx.AsyncClient(timeout=2.5) as client:
+            res = await client.get(f"{base_url.rstrip('/')}/health")
+            if res.status_code == 200:
+                return True, "Reachable"
+            return False, f"HTTP {res.status_code}"
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"
 
 
 # ==============================================================================
 # 2. SECURITY, SMS PARSER & WEBHOOK DISPATCHER
 # ==============================================================================
 
-_RATE_BUCKETS: dict[str, list[float]] = defaultdict(list)
+_RATE_BUCKETS: Dict[str, List[float]] = defaultdict(list)
 
 
 def hash_secret(raw_value: str) -> str:
     return hashlib.sha256(raw_value.encode("utf-8")).hexdigest()
 
 
-def generate_api_key() -> tuple[str, str, str]:
+def generate_api_key() -> Tuple[str, str, str]:
     raw_key = f"pv_live_{secrets.token_hex(24)}"
     prefix = f"{raw_key[:14]}...{raw_key[-4:]}"
     return raw_key, prefix, hash_secret(raw_key)
 
 
-def generate_device_token() -> tuple[str, str]:
+def generate_device_token() -> Tuple[str, str]:
     raw_token = f"pv_dev_{secrets.token_hex(24)}"
     return raw_token, hash_secret(raw_token)
 
@@ -305,7 +345,7 @@ def sign_webhook_payload(secret: str, timestamp: str, payload_json: str) -> str:
     return hmac.new(secret.encode("utf-8"), f"{timestamp}.{payload_json}".encode("utf-8"), hashlib.sha256).hexdigest()
 
 
-def is_allowed_webhook_url(url: str) -> tuple[bool, str | None]:
+def is_allowed_webhook_url(url: str) -> Tuple[bool, Optional[str]]:
     try:
         parsed = urlparse(url)
     except Exception:
@@ -776,6 +816,7 @@ class BotForms(StatesGroup):
     waiting_pm_type = State()
     waiting_pm_instructions = State()
     waiting_support_report = State()
+    waiting_server_url = State()
 
 
 def main_menu_keyboard() -> ReplyKeyboardMarkup:
@@ -864,6 +905,7 @@ async def handle_app_download(message: Message) -> None:
     status_txt = device["status"] if device else "NOT CONNECTED"
     last_sync = device["last_sync_at"] if device and device["last_sync_at"] else "Never"
     err_txt = f"\nSync Error: {device['last_error']}" if device and device["last_error"] else ""
+    current_url = get_effective_base_url()
 
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
@@ -873,11 +915,13 @@ async def handle_app_download(message: Message) -> None:
                 InlineKeyboardButton(text="Resume", callback_data="app:resume"),
                 InlineKeyboardButton(text="Disconnect", callback_data="app:disconnect"),
             ],
+            [InlineKeyboardButton(text="Set Server IP:Port / URL", callback_data="app:seturl")],
         ]
     )
     await message.answer(
         f"Android SMS Reader App\n"
         f"APK Download: {APP_DOWNLOAD_LINK}\n"
+        f"Server URL: {current_url}\n"
         f"Connection Status: {status_txt}\n"
         f"Last Sync: {last_sync}{err_txt}\n\n"
         f"Tap 'Generate Connect Key' below, paste the key inside the Android App, and tap Connect.",
@@ -886,10 +930,19 @@ async def handle_app_download(message: Message) -> None:
 
 
 @router.callback_query(F.data.startswith("app:"))
-async def cb_app_action(callback: CallbackQuery) -> None:
+async def cb_app_action(callback: CallbackQuery, state: FSMContext) -> None:
     member = ensure_member(callback.from_user)
     action = callback.data.split(":")[1]
     now = utc_now()
+    if action == "seturl":
+        await state.set_state(BotForms.waiting_server_url)
+        await callback.message.answer(
+            "Send your hosting Server URL or IP:Port (example: `http://123.45.67.89:25410` or `https://mybot.onrender.com`), or send `auto` to reset:",
+            parse_mode="Markdown",
+        )
+        await callback.answer()
+        return
+
     with db_session() as conn:
         if action == "pair":
             code = f"{secrets.randbelow(900000) + 100000}"
@@ -900,9 +953,16 @@ async def cb_app_action(callback: CallbackQuery) -> None:
                 "INSERT INTO reader_devices (member_id, device_id, device_name, pairing_code, pairing_token_hash, status, created_at, updated_at) VALUES (?, ?, 'Android Phone', ?, ?, 'PAIRED', ?, ?)",
                 (member["id"], dev_id, code, tok_hash, now, now),
             )
-            connect_key = build_connect_key(PUBLIC_BASE_URL, code)
+            effective_url = get_effective_base_url()
+            connect_key = build_connect_key(effective_url, code)
+            reachable, reach_note = await check_server_reachability(effective_url)
+            reach_line = (
+                f"Server Reachable: YES ({effective_url})"
+                if reachable
+                else f"Warning: {effective_url} is NOT reachable from outside ({reach_note}).\nIf your host gave you a specific IP:Port or domain, tap 'Set Server IP:Port / URL' in App Download."
+            )
             await callback.message.answer(
-                f"Copy this Connect Key and paste it into the Android App:\n\n`{connect_key}`\n\n(No separate URL needed!)",
+                f"Copy this Connect Key and paste it into the Android App:\n\n`{connect_key}`\n\n{reach_line}",
                 parse_mode="Markdown",
             )
         else:
@@ -916,15 +976,40 @@ async def cb_app_action(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
+@router.message(BotForms.waiting_server_url)
+async def process_server_url(message: Message, state: FSMContext) -> None:
+    raw = message.text.strip()
+    await state.clear()
+    with db_session() as conn:
+        if raw.lower() == "auto":
+            conn.execute("DELETE FROM bot_config WHERE key = 'server_url'")
+            effective = PUBLIC_BASE_URL
+        else:
+            cleaned = raw if raw.startswith(("http://", "https://")) else f"http://{raw}"
+            cleaned = cleaned.rstrip("/")
+            conn.execute(
+                "INSERT INTO bot_config (key, value) VALUES ('server_url', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (cleaned,),
+            )
+            effective = cleaned
+    reachable, note = await check_server_reachability(effective)
+    status_note = "Reachable!" if reachable else f"Not reachable yet ({note})"
+    await message.answer(
+        f"Server URL updated to: {effective}\nTest result: {status_note}\nNow tap 'App Download' -> 'Generate Connect Key'.",
+        reply_markup=main_menu_keyboard(),
+    )
+
+
 @router.message(F.text == "Support / Help")
 async def handle_support(message: Message) -> None:
+    current_url = get_effective_base_url()
     kb = InlineKeyboardMarkup(
         inline_keyboard=[[InlineKeyboardButton(text="Report Problem", callback_data="sup:report")]]
     )
     await message.answer(
         f"Support / Help\n"
         f"Contact: {SUPPORT_CONTACT}\n"
-        f"API Base: {PUBLIC_BASE_URL}/api/v1\n\n"
+        f"API Base: {current_url}/api/v1\n\n"
         f"FAQ:\n"
         f"- API Key identifies your account automatically (no platform selection needed).\n"
         f"- Custom Amount never restricts dynamic API amounts.\n"
@@ -971,7 +1056,7 @@ async def handle_key_generate(message: Message) -> None:
     )
     await message.answer(
         f"API Setup Center\n"
-        f"Endpoint: {PUBLIC_BASE_URL}/api/v1\n"
+        f"Endpoint: {get_effective_base_url()}/api/v1\n"
         f"Active Key: {key_row['key_prefix'] if key_row else 'None'}\n"
         f"Connection Status: {'Connected' if member['api_connection_verified'] and key_row else 'Not Connected'}\n"
         f"Webhook: {wh['webhook_url'] if wh and wh['webhook_url'] else 'Not Configured'}",
@@ -1052,7 +1137,7 @@ async def process_webhook_url(message: Message, state: FSMContext) -> None:
 @router.callback_query(F.data == "key:docs")
 async def cb_key_docs(callback: CallbackQuery) -> None:
     await callback.message.answer(
-        f"API Documentation ({PUBLIC_BASE_URL}/api/v1)\n"
+        f"API Documentation ({get_effective_base_url()}/api/v1)\n"
         f"Header: Authorization: Bearer <API_KEY>\n\n"
         f"1. GET /api/v1/connection-test\n"
         f"2. POST /api/v1/payments/create  -> {{order_id, amount, provider}}\n"
@@ -1234,6 +1319,16 @@ async def process_pm_instructions(message: Message, state: FSMContext) -> None:
 # 5. COMBINED ENTRYPOINT (FASTAPI SERVER + TELEGRAM BOT IN ONE HOSTED PROCESS)
 # ==============================================================================
 
+async def _serve_api(server: uvicorn.Server) -> None:
+    global api_listen_error
+    try:
+        logging.info("Starting FastAPI server on http://0.0.0.0:%s (base=%s)", PORT, get_effective_base_url())
+        await server.serve()
+    except (OSError, SystemExit) as exc:
+        api_listen_error = str(exc) or f"Port {PORT} unavailable"
+        logging.warning("API server port %s unavailable (%s); Telegram Bot polling stays active.", PORT, exc)
+
+
 async def run_all() -> None:
     global bot_instance
     init_db()
@@ -1241,16 +1336,20 @@ async def run_all() -> None:
     config = uvicorn.Config(api_app, host="0.0.0.0", port=PORT, log_level="info")
     server = uvicorn.Server(config)
 
-    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    token = TELEGRAM_BOT_TOKEN
     if not token:
-        logging.warning("TELEGRAM_BOT_TOKEN not set — running API server only.")
+        logging.warning("TELEGRAM_BOT_TOKEN not set — set env var or replace BOT_TOKEN in bot.py.")
         await server.serve()
         return
 
     bot_instance = Bot(token=token)
+    me = await bot_instance.get_me()
+    await bot_instance.delete_webhook(drop_pending_updates=True)
+    logging.info("Telegram Bot connected as @%s (id=%s)", me.username, me.id)
+
     dp = Dispatcher()
     dp.include_router(router)
-    await asyncio.gather(server.serve(), dp.start_polling(bot_instance, handle_signals=False))
+    await asyncio.gather(_serve_api(server), dp.start_polling(bot_instance, handle_signals=False))
 
 
 if __name__ == "__main__":

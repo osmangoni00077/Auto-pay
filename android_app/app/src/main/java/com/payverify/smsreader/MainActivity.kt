@@ -16,15 +16,23 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 class MainActivity : AppCompatActivity() {
     private lateinit var prefs: SecurePrefs
-    private val httpClient = OkHttpClient()
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .build()
 
     private val smsPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { refreshUi() }
+
+    private var isConnecting = false
+    private var statusMessage: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -35,30 +43,34 @@ class MainActivity : AppCompatActivity() {
         val btnConnect = findViewById<Button>(R.id.btnConnect)
 
         btnConnect.setOnClickListener {
+            if (isConnecting) return@setOnClickListener
+
             if (prefs.isPaired()) {
                 prefs.disconnect()
+                statusMessage = null
                 refreshUi()
                 return@setOnClickListener
             }
 
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECEIVE_SMS) != PackageManager.PERMISSION_GRANTED) {
-                smsPermissionLauncher.launch(
-                    arrayOf(Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_SMS)
-                )
-            }
-
-            val rawInput = etConnectKey.text.toString().trim()
+            val rawInput = etConnectKey.text.toString()
             val decoded = parseConnectKey(rawInput)
             if (decoded == null) {
-                prefs.setLastError("Invalid Connect Key. Copy PV1-... key from Telegram Bot -> App Download.")
+                prefs.setLastError("Invalid Connect Key. Copy the PV1-... key from Telegram Bot -> App Download.")
                 refreshUi()
                 return@setOnClickListener
             }
 
             val (baseUrl, code) = decoded
+            isConnecting = true
+            statusMessage = "Connecting to $baseUrl ..."
+            prefs.setLastError(null)
+            refreshUi()
+
             thread {
                 try {
-                    val body = JSONObject().put("pairing_code", code).put("device_name", android.os.Build.MODEL)
+                    val body = JSONObject()
+                        .put("pairing_code", code)
+                        .put("device_name", android.os.Build.MODEL ?: "Android Phone")
                     val req = Request.Builder()
                         .url("$baseUrl/api/android/pair")
                         .post(body.toString().toRequestBody("application/json".toMediaType()))
@@ -69,35 +81,58 @@ class MainActivity : AppCompatActivity() {
                             val json = JSONObject(text)
                             prefs.savePairing(baseUrl, json.getString("device_id"), json.getString("device_token"))
                             prefs.setLastError(null)
+                            runOnUiThread {
+                                ensureSmsPermission()
+                            }
                         } else {
-                            prefs.setLastError("Connect error ${res.code}")
+                            val detail = try {
+                                JSONObject(text).optString("detail", text)
+                            } catch (_: Exception) {
+                                text
+                            }
+                            prefs.setLastError("Server $baseUrl returned HTTP ${res.code}: ${detail.ifBlank { res.message }}")
                         }
                     }
                 } catch (e: Exception) {
-                    prefs.setLastError(e.message)
+                    val msg = e.message ?: e.javaClass.simpleName
+                    prefs.setLastError("Cannot reach $baseUrl ($msg)")
+                } finally {
+                    isConnecting = false
+                    statusMessage = null
+                    runOnUiThread { refreshUi() }
                 }
-                runOnUiThread { refreshUi() }
             }
         }
 
         refreshUi()
     }
 
+    private fun ensureSmsPermission() {
+        val receiveGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED
+        val readGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED
+        if (!receiveGranted || !readGranted) {
+            smsPermissionLauncher.launch(
+                arrayOf(Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_SMS)
+            )
+        }
+    }
+
     private fun parseConnectKey(input: String): Pair<String, String>? {
-        if (input.startsWith("PV1-")) {
+        val cleaned = input.trim().trim('`', '"', '\'').replace(Regex("\\s+"), "")
+        if (cleaned.startsWith("PV1-", ignoreCase = true)) {
             return try {
-                val payload = input.removePrefix("PV1-")
+                val payload = cleaned.substring(4)
                 val decodedBytes = Base64.decode(payload, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
                 val parts = String(decodedBytes, Charsets.UTF_8).split("|")
                 if (parts.size == 2 && parts[0].isNotBlank() && parts[1].isNotBlank()) {
-                    parts[0].trimEnd('/') to parts[1].trim()
+                    parts[0].trim().trimEnd('/') to parts[1].trim()
                 } else null
             } catch (_: Exception) {
                 null
             }
         }
-        if (BuildConfig.DEFAULT_SERVER_URL.isNotEmpty() && input.isNotBlank()) {
-            return BuildConfig.DEFAULT_SERVER_URL.trimEnd('/') to input
+        if (BuildConfig.DEFAULT_SERVER_URL.isNotEmpty() && cleaned.isNotBlank()) {
+            return BuildConfig.DEFAULT_SERVER_URL.trimEnd('/') to cleaned
         }
         return null
     }
@@ -111,17 +146,23 @@ class MainActivity : AppCompatActivity() {
         val hasSmsPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED
 
         etConnectKey.visibility = if (paired) View.GONE else View.VISIBLE
-        btnConnect.text = if (paired) "Disconnect" else "Connect"
+        btnConnect.isEnabled = !isConnecting
+        btnConnect.text = when {
+            isConnecting -> "Connecting..."
+            paired -> "Disconnect"
+            else -> "Connect"
+        }
 
-        tvStatus.text = if (paired) {
-            buildString {
+        tvStatus.text = when {
+            statusMessage != null -> statusMessage!!
+            paired -> buildString {
                 appendLine("Status: Connected (Checking SMS)")
+                appendLine("Server: ${prefs.getBaseUrl()}")
                 appendLine("SMS Permission: ${if (hasSmsPerm) "Granted" else "Tap Connect & Allow SMS"}")
                 appendLine("Last Check: ${prefs.getLastSync()}")
                 prefs.getLastError()?.let { appendLine("Error: $it") }
             }
-        } else {
-            buildString {
+            else -> buildString {
                 appendLine("Status: Not Connected")
                 appendLine("Paste the Connect Key from Telegram Bot -> App Download and tap Connect.")
                 prefs.getLastError()?.let { appendLine("Error: $it") }
