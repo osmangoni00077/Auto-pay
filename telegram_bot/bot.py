@@ -6,10 +6,12 @@ import ipaddress
 import json
 import logging
 import os
+import platform
 import re
 import secrets
 import socket
 import sqlite3
+import stat
 import time
 import urllib.request
 from collections import defaultdict
@@ -92,6 +94,11 @@ def detect_public_base_url() -> str:
 
 
 PUBLIC_BASE_URL = detect_public_base_url()
+ACTIVE_PORT: int = PORT
+TUNNEL_BASE_URL: Optional[str] = None
+TUNNEL_ERROR: Optional[str] = None
+_TUNNEL_LOCK: Optional[asyncio.Lock] = None
+_TUNNEL_PROC: Optional[asyncio.subprocess.Process] = None
 api_listen_error: Optional[str] = None
 
 
@@ -291,6 +298,21 @@ def init_db() -> None:
         )
 
 
+def has_explicit_cloud_url() -> bool:
+    for env_key in (
+        "BACKEND_BASE_URL",
+        "RENDER_EXTERNAL_URL",
+        "RAILWAY_STATIC_URL",
+        "RAILWAY_PUBLIC_DOMAIN",
+        "KOYEB_PUBLIC_DOMAIN",
+        "REPLIT_DEV_DOMAIN",
+        "FLY_APP_NAME",
+    ):
+        if os.getenv(env_key, "").strip():
+            return True
+    return False
+
+
 def get_effective_base_url() -> str:
     try:
         with db_session() as conn:
@@ -299,20 +321,136 @@ def get_effective_base_url() -> str:
                 return row["value"].strip().rstrip("/")
     except Exception:
         pass
+    if TUNNEL_BASE_URL:
+        return TUNNEL_BASE_URL
     return PUBLIC_BASE_URL
 
 
 async def check_server_reachability(base_url: str) -> Tuple[bool, str]:
     if api_listen_error:
-        return False, f"API server port {PORT} failed to bind ({api_listen_error})"
+        return False, f"API server port {ACTIVE_PORT} failed to bind ({api_listen_error})"
     try:
-        async with httpx.AsyncClient(timeout=2.5) as client:
+        async with httpx.AsyncClient(timeout=3.0) as client:
             res = await client.get(f"{base_url.rstrip('/')}/health")
             if res.status_code == 200:
                 return True, "Reachable"
             return False, f"HTTP {res.status_code}"
     except Exception as exc:
         return False, f"{type(exc).__name__}: {exc}"
+
+
+def _cloudflared_download_url() -> Optional[str]:
+    if platform.system().lower() != "linux":
+        return None
+    arch = platform.machine().lower()
+    if arch in ("x86_64", "amd64"):
+        return "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
+    if arch in ("aarch64", "arm64"):
+        return "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64"
+    return None
+
+
+def _ensure_cloudflared_binary() -> Path:
+    url = _cloudflared_download_url()
+    if not url:
+        raise RuntimeError(f"Auto-tunnel unsupported on {platform.system()} {platform.machine()}")
+    bin_path = DB_PATH.parent / "cloudflared"
+    bin_path.parent.mkdir(parents=True, exist_ok=True)
+    if not bin_path.exists() or bin_path.stat().st_size < 1_000_000:
+        logging.info("Downloading cloudflared for automatic HTTPS tunnel...")
+        urllib.request.urlretrieve(url, str(bin_path))
+    mode = bin_path.stat().st_mode
+    bin_path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return bin_path
+
+
+async def _drain_stream(stream: Optional[asyncio.StreamReader]) -> None:
+    if not stream:
+        return
+    try:
+        while await stream.readline():
+            pass
+    except Exception:
+        pass
+
+
+async def ensure_public_tunnel() -> Optional[str]:
+    global TUNNEL_BASE_URL, TUNNEL_ERROR, _TUNNEL_LOCK, _TUNNEL_PROC
+    if _TUNNEL_LOCK is None:
+        _TUNNEL_LOCK = asyncio.Lock()
+
+    async with _TUNNEL_LOCK:
+        if TUNNEL_BASE_URL and _TUNNEL_PROC and _TUNNEL_PROC.returncode is None:
+            return TUNNEL_BASE_URL
+
+        # Skip tunnel if user manually configured server_url or a cloud domain is present
+        try:
+            with db_session() as conn:
+                row = conn.execute("SELECT value FROM bot_config WHERE key = 'server_url'").fetchone()
+                if row and row["value"].strip():
+                    return None
+        except Exception:
+            pass
+
+        if has_explicit_cloud_url() and ACTIVE_PORT == PORT:
+            ok, _ = await check_server_reachability(PUBLIC_BASE_URL)
+            if ok:
+                return None
+
+        if ACTIVE_PORT == PORT:
+            ok, _ = await check_server_reachability(PUBLIC_BASE_URL)
+            if ok:
+                logging.info("Direct public URL is reachable: %s", PUBLIC_BASE_URL)
+                return None
+
+        try:
+            bin_path = await asyncio.to_thread(_ensure_cloudflared_binary)
+            proc = await asyncio.create_subprocess_exec(
+                str(bin_path),
+                "tunnel",
+                "--no-autoupdate",
+                "--url",
+                f"http://127.0.0.1:{ACTIVE_PORT}",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _TUNNEL_PROC = proc
+            found_url: Optional[str] = None
+            deadline = time.monotonic() + 25.0
+            pattern = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
+
+            while time.monotonic() < deadline:
+                if proc.returncode is not None:
+                    break
+                if proc.stderr is None:
+                    break
+                try:
+                    raw_line = await asyncio.wait_for(proc.stderr.readline(), timeout=1.5)
+                except asyncio.TimeoutError:
+                    continue
+                if not raw_line:
+                    continue
+                line = raw_line.decode("utf-8", errors="ignore")
+                match = pattern.search(line)
+                if match:
+                    found_url = match.group(0).rstrip("/")
+                    break
+
+            if found_url:
+                TUNNEL_BASE_URL = found_url
+                TUNNEL_ERROR = None
+                asyncio.create_task(_drain_stream(proc.stdout))
+                asyncio.create_task(_drain_stream(proc.stderr))
+                logging.info("Automatic HTTPS Tunnel Ready: %s -> http://127.0.0.1:%s", found_url, ACTIVE_PORT)
+                return found_url
+
+            TUNNEL_ERROR = "Tunnel URL did not appear in time"
+            if proc.returncode is None:
+                proc.terminate()
+        except Exception as exc:
+            TUNNEL_ERROR = str(exc) or type(exc).__name__
+            logging.warning("Auto-tunnel failed: %s", TUNNEL_ERROR)
+        return None
 
 
 # ==============================================================================
@@ -943,36 +1081,44 @@ async def cb_app_action(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.answer()
         return
 
-    with db_session() as conn:
-        if action == "pair":
-            code = f"{secrets.randbelow(900000) + 100000}"
-            dev_id = f"DEV-{secrets.token_hex(3).upper()}"
-            _, tok_hash = generate_device_token()
+    if action == "pair":
+        await callback.answer()
+        code = f"{secrets.randbelow(900000) + 100000}"
+        dev_id = f"DEV-{secrets.token_hex(3).upper()}"
+        _, tok_hash = generate_device_token()
+        with db_session() as conn:
             conn.execute("UPDATE reader_devices SET status = 'DISCONNECTED', updated_at = ? WHERE member_id = ?", (now, member["id"]))
             conn.execute(
                 "INSERT INTO reader_devices (member_id, device_id, device_name, pairing_code, pairing_token_hash, status, created_at, updated_at) VALUES (?, ?, 'Android Phone', ?, ?, 'PAIRED', ?, ?)",
                 (member["id"], dev_id, code, tok_hash, now, now),
             )
-            effective_url = get_effective_base_url()
-            connect_key = build_connect_key(effective_url, code)
-            reachable, reach_note = await check_server_reachability(effective_url)
-            reach_line = (
-                f"Server Reachable: YES ({effective_url})"
-                if reachable
-                else f"Warning: {effective_url} is NOT reachable from outside ({reach_note}).\nIf your host gave you a specific IP:Port or domain, tap 'Set Server IP:Port / URL' in App Download."
-            )
-            await callback.message.answer(
-                f"Copy this Connect Key and paste it into the Android App:\n\n`{connect_key}`\n\n{reach_line}",
-                parse_mode="Markdown",
-            )
+        if not TUNNEL_BASE_URL:
+            await ensure_public_tunnel()
+        effective_url = get_effective_base_url()
+        connect_key = build_connect_key(effective_url, code)
+        reachable, reach_note = await check_server_reachability(effective_url)
+        if reachable:
+            reach_line = f"Server Reachable: YES ({effective_url})"
         else:
-            dev = conn.execute("SELECT id FROM reader_devices WHERE member_id = ? ORDER BY id DESC LIMIT 1", (member["id"],)).fetchone()
-            if not dev:
-                await callback.answer("No device paired yet.", show_alert=True)
-                return
-            new_status = {"pause": "PAUSED", "resume": "ACTIVE", "disconnect": "DISCONNECTED"}.get(action, "PAUSED")
-            conn.execute("UPDATE reader_devices SET status = ?, updated_at = ? WHERE id = ?", (new_status, now, dev["id"]))
-            await callback.message.answer(f"Android App status changed to: {new_status}")
+            tunnel_hint = f" (Auto-tunnel: {TUNNEL_ERROR})" if TUNNEL_ERROR else ""
+            reach_line = (
+                f"Warning: {effective_url} is NOT reachable from outside ({reach_note}){tunnel_hint}.\n"
+                f"If your host gave you a specific IP:Port or domain, tap 'Set Server IP:Port / URL' in App Download."
+            )
+        await callback.message.answer(
+            f"Copy this Connect Key and paste it into the Android App:\n\n`{connect_key}`\n\n{reach_line}",
+            parse_mode="Markdown",
+        )
+        return
+
+    with db_session() as conn:
+        dev = conn.execute("SELECT id FROM reader_devices WHERE member_id = ? ORDER BY id DESC LIMIT 1", (member["id"],)).fetchone()
+        if not dev:
+            await callback.answer("No device paired yet.", show_alert=True)
+            return
+        new_status = {"pause": "PAUSED", "resume": "ACTIVE", "disconnect": "DISCONNECTED"}.get(action, "PAUSED")
+        conn.execute("UPDATE reader_devices SET status = ?, updated_at = ? WHERE id = ?", (new_status, now, dev["id"]))
+        await callback.message.answer(f"Android App status changed to: {new_status}")
     await callback.answer()
 
 
@@ -1319,27 +1465,47 @@ async def process_pm_instructions(message: Message, state: FSMContext) -> None:
 # 5. COMBINED ENTRYPOINT (FASTAPI SERVER + TELEGRAM BOT IN ONE HOSTED PROCESS)
 # ==============================================================================
 
-async def _serve_api(server: uvicorn.Server) -> None:
+def _pick_bind_host_port() -> Tuple[str, int]:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("0.0.0.0", PORT))
+            return "0.0.0.0", PORT
+    except OSError:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            free_port = s.getsockname()[1]
+            logging.warning("Port %s is already in use; using local port %s with auto-tunnel.", PORT, free_port)
+            return "127.0.0.1", free_port
+
+
+async def _serve_api(server: uvicorn.Server, listen_host: str, listen_port: int) -> None:
     global api_listen_error
     try:
-        logging.info("Starting FastAPI server on http://0.0.0.0:%s (base=%s)", PORT, get_effective_base_url())
+        logging.info("Starting FastAPI server on http://%s:%s", listen_host, listen_port)
         await server.serve()
     except (OSError, SystemExit) as exc:
-        api_listen_error = str(exc) or f"Port {PORT} unavailable"
-        logging.warning("API server port %s unavailable (%s); Telegram Bot polling stays active.", PORT, exc)
+        api_listen_error = str(exc) or f"Port {listen_port} unavailable"
+        logging.warning("API server port %s unavailable (%s); Telegram Bot polling stays active.", listen_port, exc)
+
+
+async def _bootstrap_tunnel_after_boot() -> None:
+    await asyncio.sleep(1.5)
+    await ensure_public_tunnel()
 
 
 async def run_all() -> None:
-    global bot_instance
+    global bot_instance, ACTIVE_PORT
     init_db()
 
-    config = uvicorn.Config(api_app, host="0.0.0.0", port=PORT, log_level="info")
+    listen_host, ACTIVE_PORT = _pick_bind_host_port()
+    config = uvicorn.Config(api_app, host=listen_host, port=ACTIVE_PORT, log_level="info")
     server = uvicorn.Server(config)
 
     token = TELEGRAM_BOT_TOKEN
     if not token:
         logging.warning("TELEGRAM_BOT_TOKEN not set — set env var or replace BOT_TOKEN in bot.py.")
-        await server.serve()
+        await asyncio.gather(_serve_api(server, listen_host, ACTIVE_PORT), _bootstrap_tunnel_after_boot())
         return
 
     bot_instance = Bot(token=token)
@@ -1349,7 +1515,11 @@ async def run_all() -> None:
 
     dp = Dispatcher()
     dp.include_router(router)
-    await asyncio.gather(_serve_api(server), dp.start_polling(bot_instance, handle_signals=False))
+    await asyncio.gather(
+        _serve_api(server, listen_host, ACTIVE_PORT),
+        _bootstrap_tunnel_after_boot(),
+        dp.start_polling(bot_instance, handle_signals=False),
+    )
 
 
 if __name__ == "__main__":
